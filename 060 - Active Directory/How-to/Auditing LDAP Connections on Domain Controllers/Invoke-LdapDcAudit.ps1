@@ -234,18 +234,133 @@ function ConvertTo-LdapHtmlReport {
         }
         "<div class='table-wrap' tabindex='0'><table><thead><tr>$($head -join '')</tr></thead><tbody>$($body -join '')</tbody></table></div>"
     }
+    function SourceCount([object[]]$DcCoverage, [string]$Source, [int]$Count) {
+        $status = @($DcCoverage | Where-Object Source -eq $Source | Select-Object -First 1)
+        if (-not $status.Count) {
+            if ($Count) { return "$Count (status unavailable)" }
+            return 'Not collected'
+        }
+        switch ($status[0].Status) {
+            'Failed' {
+                if ($Count) { return "$Count (partial; failed)" }
+                return 'Unavailable'
+            }
+            'Partial' { return "$Count (partial)" }
+            'Truncated' { return "$Count (truncated)" }
+            default { return [string]$Count }
+        }
+    }
+
     $observations = @($Rows | Where-Object RecordType -eq 'Observation')
     $coverage = @($Rows | Where-Object RecordType -eq 'Coverage')
     $issues = @($coverage | Where-Object Status -in @('Failed', 'Partial', 'Truncated', 'RetentionGap'))
-    $clients = @($observations | Where-Object ClientIP | Select-Object -ExpandProperty ClientIP -Unique)
+    $networkEvents = @($observations | Where-Object Source -eq 'Security/5156')
+    $bindEvents = @($observations | Where-Object Source -eq 'Directory Service/2889')
+    $tcpSamples = @($observations | Where-Object Source -eq 'TCP snapshot')
+    $clientGroups = @($observations | Where-Object ClientIP | Group-Object ClientIP | Sort-Object Count -Descending)
+
+    $attention = @(foreach ($entry in $coverage) {
+        $problem = $null
+        $action = $null
+        switch ($entry.Status) {
+            'RetentionGap' {
+                $problem = 'The oldest retained event is newer than the start of the requested window.'
+                if ($entry.Details -match 'Oldest retained channel event: (?<time>\S+Z)') {
+                    $oldest = [datetime]::MinValue
+                    if ([datetime]::TryParse($Matches.time, [ref]$oldest) -and
+                        $oldest.ToUniversalTime() -gt $EndUtc.ToUniversalTime()) {
+                        $problem = 'The oldest retained event is after the requested event window.'
+                    }
+                }
+                $action = 'Check log retention and when auditing was enabled. The available history may be incomplete.'
+            }
+            'Truncated' {
+                $problem = 'Some matching events were not collected because the limit was reached.'
+                $action = 'Increase MaxEventsPerSource or use a shorter event window.'
+            }
+            'Partial' {
+                $problem = 'Some events could not be interpreted.'
+                $action = 'Review the parsing diagnostics and event record IDs below.'
+            }
+            'Failed' {
+                $problem = 'This collection or verification failed.'
+                $action = 'Review the details and permissions, then retry the affected source.'
+            }
+            'NotEnabled' {
+                $problem = 'LDAP diagnostics are currently below level 2.'
+                $action = 'Event 2889 requires level 2 or higher when the bind occurs. Check the current and previous settings.'
+            }
+        }
+        if ($problem) {
+            [pscustomobject]@{ DC=$entry.DC; Source=$entry.Source; Finding=$problem; Action=$action; Details=$entry.Details }
+        } elseif ($entry.Source -eq 'LDAP diagnostics (current)' -and
+            $entry.Details -match '16 LDAP Interface Events =\s*(?<level>\d+)\.' -and
+            [long]$Matches.level -ge 3) {
+            [pscustomobject]@{
+                DC=$entry.DC; Source=$entry.Source
+                Finding="LDAP diagnostics are currently set to level $($Matches.level)."
+                Action='Level 2 is sufficient for 2889. Higher levels can increase log volume and affect performance; review the setting before changing it.'
+                Details=$entry.Details
+            }
+        }
+    })
+    $attentionHtml = if ($attention.Count) {
+        Table $attention ([ordered]@{ DC='DC'; Source='Source'; Finding='What needs attention'; Action='Suggested check'; Details='Details' })
+    } else {
+        '<p class="empty">No collection issues or diagnostic-level warnings were reported. This does not prove that logging was enabled throughout the requested window.</p>'
+    }
+
+    $dcSummary = @(foreach ($dc in $Controllers) {
+        $dcObservations = @($observations | Where-Object DC -eq $dc)
+        $dcCoverage = @($coverage | Where-Object DC -eq $dc)
+        [pscustomobject]@{
+            DC=$dc
+            Network=SourceCount $dcCoverage 'Security/5156' @($dcObservations | Where-Object Source -eq 'Security/5156').Count
+            Binds=SourceCount $dcCoverage 'Directory Service/2889' @($dcObservations | Where-Object Source -eq 'Directory Service/2889').Count
+            TCP=SourceCount $dcCoverage 'TCP snapshot' @($dcObservations | Where-Object Source -eq 'TCP snapshot').Count
+        }
+    })
+    $dcSummaryHtml = Table $dcSummary ([ordered]@{ DC='DC'; Network='Allowed network events (5156)'; Binds='Insecure bind events (2889)'; TCP='TCP endpoints sampled' })
+
+    $portRows = @(foreach ($port in 389, 636, 3268, 3269) {
+        $label = switch ($port) {
+            389 { 'LDAP' }
+            636 { 'LDAPS' }
+            3268 { 'Global Catalog' }
+            3269 { 'Global Catalog over TLS' }
+        }
+        [pscustomobject]@{
+            Port=$port; TypicalUse=$label
+            Network=@($networkEvents | Where-Object DCPort -eq $port).Count
+            TCP=@($tcpSamples | Where-Object DCPort -eq $port).Count
+        }
+    })
+    $portsHtml = Table $portRows ([ordered]@{ Port='Port'; TypicalUse='Typical use'; Network='Allowed network events (5156)'; TCP='TCP endpoints sampled' })
+
+    $clientRows = @(foreach ($group in @($clientGroups | Select-Object -First 25)) {
+        $items = @($group.Group)
+        [pscustomobject]@{
+            IP=$group.Name
+            Network=@($items | Where-Object Source -eq 'Security/5156').Count
+            Binds=@($items | Where-Object Source -eq 'Directory Service/2889').Count
+            TCP=@($items | Where-Object Source -eq 'TCP snapshot').Count
+            DCs=(@($items | Select-Object -ExpandProperty DC -Unique) -join ', ')
+        }
+    })
+    $clientsHtml = Table $clientRows ([ordered]@{ IP='Observed IP'; Network='5156 events'; Binds='2889 events'; TCP='TCP endpoints'; DCs='DCs observed' })
+    $bindShown = @($bindEvents | Sort-Object FirstSeenUtc -Descending | Select-Object -First 25)
+    $bindsHtml = Table $bindShown ([ordered]@{
+        DC='DC'; FirstSeenUtc='Event UTC'; ClientIP='Client IP'
+        AttemptedIdentity='Attempted identity'; BindingType='Bind type'; RecordId='Event record'
+    })
+    $bindMessage = if ($bindEvents.Count) {
+        "$($bindEvents.Count) insecure bind event(s) were collected. They identify attempted accounts, not necessarily successful authentications."
+    } else {
+        'No insecure bind events (2889) were collected. This does not prove that all binds were secure: check logging and retention.'
+    }
+
     $coverageHtml = Table $coverage ([ordered]@{ DC='DC'; Source='Source'; Status='Status'; Records='Rows'; Errors='Errors'; Details='Coverage / diagnostics' })
     $issueClass = if ($issues.Count) { 'metric issue' } else { 'metric' }
-    $sourcePanels = foreach ($source in 'Security/5156', 'Directory Service/2889', 'TCP snapshot') {
-        $count = @($observations | Where-Object Source -eq $source).Count
-        $percent = if ($observations.Count) { 100.0 * $count / $observations.Count } else { 0 }
-        $width = $percent.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
-        "<div class='source'><div><strong>$(Encode $source)</strong><span>$count rows</span></div><div class='track'><div style='width:$width%'></div></div></div>"
-    }
     $dcPanels = for ($index = 0; $index -lt $Controllers.Count; $index++) {
         $dc = $Controllers[$index]
         $evidence = @($observations | Where-Object DC -eq $dc | Sort-Object FirstSeenUtc -Descending)
@@ -255,10 +370,10 @@ function ConvertTo-LdapHtmlReport {
             ClientIP='Client IP'; ClientPort='Client port'; DCIP='DC IP'; DCPort='DC port'
             AttemptedIdentity='Attempted identity (2889 only)'; BindingType='Bind type'; RecordId='Event record'
         })
-        "<details class='dc-panel' open><summary>$(Encode $dc)<span>$($evidence.Count) evidence rows</span></summary><div class='dc-body'><p class='muted'>Showing $($shown.Count) of $($evidence.Count) rows. The CSV contains all collected rows.</p>$table</div></details>"
+        "<details class='dc-panel'><summary>$(Encode $dc)<span>$($evidence.Count) evidence rows</span></summary><div class='dc-body'><p class='muted'>Showing $($shown.Count) of $($evidence.Count) rows. The CSV contains all collected rows.</p>$table</div></details>"
     }
     $errorRows = @($Rows | Where-Object RecordType -eq 'ParseError')
-    $errorsHtml = Table $errorRows ([ordered]@{ DC='DC'; Source='Source'; Details='Parsing error' })
+    $errorsHtml = Table $errorRows ([ordered]@{ DC='DC'; Source='Source'; RecordId='Event record'; Details='Parsing error' })
     $window = "$(Encode $StartUtc.ToString('u')) to $(Encode $EndUtc.ToString('u'))"
     @"
 <!doctype html>
@@ -274,31 +389,46 @@ main{max-width:1248px;margin:auto;padding:28px 24px}nav{display:flex;gap:12px;fl
 .metric{padding:20px;border-top:3px solid var(--teal)}.metric small{display:block;color:var(--muted)}.value{font-size:32px;font-weight:700}
 .metric.issue{border-top-color:#af3541}.metric.issue .value{color:#af3541}.badge{display:inline-block;padding:2px 8px;border-radius:5px;font-weight:600}.bad{background:#ffe5e8;color:#9e2433}.warn{background:#fff0d6;color:#82500c}.neutral{background:#e8f2f1;color:#17625b}
 .notice{background:#fffaf0;border-left:4px solid var(--amber);padding:16px 20px;margin:24px 0;border-radius:6px}
-section{margin:28px 0}h2{font-size:23px;margin-bottom:12px}.card{padding:22px}.source{margin:12px 0 20px}.source>div:first-child{display:flex;justify-content:space-between}
-.track{background:#edf1f7;height:9px;border-radius:6px;margin-top:8px;overflow:hidden}.track div{height:100%;background:var(--teal)}
+section{margin:28px 0}h2{font-size:23px;margin-bottom:12px}.card{padding:22px}.card p:first-child{margin-top:0}.card p:last-child{margin-bottom:0}
 .table-wrap{overflow:auto;max-height:620px;border:1px solid var(--line);border-radius:8px}table{width:100%;border-collapse:collapse;font-size:12px}
 th{position:sticky;top:0;background:#edf2f8;text-align:left;color:var(--muted)}th,td{padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
 td{white-space:pre-line;overflow-wrap:anywhere;min-width:85px}tr:nth-child(even){background:#fafcfe}
 .dc-panel{margin:16px 0;overflow:hidden}.dc-panel summary{cursor:pointer;padding:18px 22px;background:#f9fbfe;font-weight:700}
 summary span{float:right;color:var(--muted);font-weight:400}.dc-body{padding:0 20px 20px}.muted,.empty,footer{color:var(--muted)}
 .empty{padding:18px;background:#f5f8fc;border:1px dashed var(--line);border-radius:8px}footer{font-size:12px;padding:20px 0}
+.explanations{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}.explanations .card{padding:18px}.explanations h3{margin:0 0 8px;font-size:16px}
 :focus-visible{outline:3px solid #3566c5;outline-offset:3px}
-@media(max-width:750px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}h1{font-size:28px}main{padding:18px 12px}summary span{float:none;display:block}}
+@media(max-width:750px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.explanations{grid-template-columns:1fr}table{min-width:720px}h1{font-size:28px}main{padding:18px 12px}summary span{float:none;display:block}}
 @media print{body{background:white}header{background:white;color:var(--ink);padding:0}header p{color:var(--muted)}main{max-width:none;padding:12px 0}nav{display:none}.table-wrap{max-height:none;overflow:visible}th{position:static}.metrics{gap:8px}.dc-panel{break-inside:auto}}
 </style></head><body>
 <header><small>Active Directory / DC-side evidence</small><h1>LDAP activity on domain controllers</h1>
-<p>Requested event window: $window</p><p>Generated: $([datetime]::UtcNow.ToString('u')) / TCP samples occur during collection</p></header>
-<main><nav><a href="#coverage">Collection coverage</a><a href="#sources">Evidence sources</a><a href="#controllers">Domain controllers</a><a href="#limits">Interpretation</a></nav>
+<p>Requested event window: $window</p><p>Report generated: $([datetime]::UtcNow.ToString('u')) / TCP samples were taken during collection; see their timestamps below</p></header>
+<main><nav><a href="#overview">Overview</a><a href="#attention">What to check</a><a href="#ports">Ports</a><a href="#clients">IP addresses</a><a href="#binds">Accounts</a><a href="#coverage">Coverage details</a><a href="#controllers">Raw evidence</a></nav>
 <div class="metrics">
-<div class="metric"><small>DCs requested</small><div class="value">$($Controllers.Count)</div></div>
-<div class="metric"><small>Observed client IPs</small><div class="value">$($clients.Count)</div></div>
-<div class="metric"><small>Evidence rows</small><div class="value">$($observations.Count)</div></div>
+<div class="metric"><small>Allowed network events (5156)</small><div class="value">$($networkEvents.Count)</div></div>
+<div class="metric"><small>Insecure bind events (2889)</small><div class="value">$($bindEvents.Count)</div></div>
+<div class="metric"><small>Observed IP values, including loopback</small><div class="value">$($clientGroups.Count)</div></div>
 <div class="$issueClass"><small>Collection issues</small><div class="value">$($issues.Count)</div></div>
 </div>
-<div class="notice"><strong>Evidence, not an exhaustive bind inventory.</strong> Rows from different sources are not merged or counted as unique connections. No data is not a clean bill of health. Review errors, truncation, logging and retention below.</div>
-<section id="coverage"><h2>Collection coverage</h2>$coverageHtml</section>
-<section id="sources"><h2>Evidence sources</h2><div class="card">$($sourcePanels -join '')<p class="muted">Counts describe evidence rows, not LDAP requests or unique connections.</p></div></section>
-<section id="controllers"><h2>Domain controllers</h2>$($dcPanels -join '')</section>
+<div class="notice"><strong>Read this as evidence, not a complete inventory.</strong> A network event does not prove that LDAP authentication succeeded or show whether a connection was signed or encrypted. Counts from different sources must not be added as unique connections.</div>
+<section id="overview"><h2>What did the audit find?</h2><div class="card">
+<p>Across $($Controllers.Count) requested DC(s), the report contains $($networkEvents.Count) network event(s), $($tcpSamples.Count) sampled TCP endpoint(s) and $($bindEvents.Count) insecure bind event(s). A sampled endpoint may also appear in the network events.</p>
+<p><strong>Accounts:</strong> $(Encode $bindMessage) Network events and TCP samples do not identify the LDAP account or client application.</p>
+<p><strong>Coverage:</strong> $($issues.Count) collection issue(s) were reported. Review the findings below, including current diagnostic settings, before drawing conclusions.</p>
+</div>
+<h3>Results by domain controller</h3>$dcSummaryHtml
+<p class="muted">A zero is the number of records collected, not proof that no activity occurred. Unavailable or partial sources are marked in the table; retention gaps are listed below.</p></section>
+<section><h2>What each source tells you</h2><div class="explanations">
+<div class="card"><h3>5156: network history</h3><p>WFP allowed a TCP connection to an LDAP port. It can appear after the connection closes, but does not prove an LDAP bind, account, TLS or signing.</p></div>
+<div class="card"><h3>2889: insecure binds</h3><p>An insecure bind attempt was logged with a client endpoint and attempted identity. Secure binds are not inventoried by this event.</p></div>
+<div class="card"><h3>TCP samples: open endpoints</h3><p>Connections seen during sampling, including ones opened before the event window. Short connections can be missed; repeated endpoints are collapsed.</p></div>
+</div></section>
+<section id="attention"><h2>What needs attention?</h2><p>These findings include collection failures, retention gaps and current LDAP diagnostic settings that need review.</p>$attentionHtml</section>
+<section id="ports"><h2>Which ports were observed?</h2>$portsHtml<p class="muted">The port suggests a typical service; it does not prove LDAP, TLS or signing. Port 389 can use StartTLS. A zero means no matching observations, not proof that the port is unused. 2889 events do not provide the destination port.</p></section>
+<section id="clients"><h2>Which IP addresses appeared?</h2>$clientsHtml<p class="muted">Showing $($clientRows.Count) of $($clientGroups.Count) observed IP values, ranked by evidence rows. Each source is counted separately; grouping by IP does not link events to one session. Loopback addresses such as 127.0.0.1 are local to each DC, not an external client. NAT and proxies can hide the original client.</p></section>
+<section id="binds"><h2>Accounts in insecure bind events</h2><p>$(Encode $bindMessage) Only identities present in 2889 are shown; no account is inferred from network events.</p>$bindsHtml<p class="muted">Showing $($bindShown.Count) of $($bindEvents.Count) events. Bind type 0 means unsigned SASL; type 1 means simple bind without TLS. The CSV contains all collected events.</p></section>
+<section id="coverage"><h2>Collection coverage and settings</h2><p><strong>Important:</strong> for WFP policy, <em>Checked</em> means the policy was read, not that Success auditing is enabled. Inspect the policy text for each DC. Current settings and the oldest retained event do not prove continuous historical coverage.</p>$coverageHtml</section>
+<section id="controllers"><h2>Raw observations by domain controller</h2><p>Expand a DC for individual records. These are evidence rows, not counts of LDAP requests or unique connections.</p>$($dcPanels -join '')</section>
 <section><h2>Parsing diagnostics</h2>$errorsHtml</section>
 <section id="limits" class="card"><h2>How to interpret</h2><ul>
 <li>5156 records WFP-permitted inbound TCP on standard LDAP ports, even if subsequently closed. It does not confirm LDAP, TLS, signing or authentication success.</li>
