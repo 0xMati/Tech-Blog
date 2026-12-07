@@ -5,12 +5,13 @@ date: 2026-12-02
 
 # Auditing LDAP Connections on Domain Controllers
 
-This audit helps identify IP addresses connecting to LDAP ports on selected domain controllers (DCs). When available, it also reports the account used in an insecure LDAP bind attempt. It collects evidence from a Tier 0 administration machine without changing the DCs or accessing client machines.
+This audit helps identify IP addresses connecting to LDAP ports on selected domain controllers (DCs). It also collects attempted bind identities and LDAP operation-context SIDs, with account names when resolvable. It collects evidence from a Tier 0 administration machine without changing the DCs or accessing client machines.
 
 | Source | What it provides | Important limit |
 |---|---|---|
 | Security **5156** | Past inbound TCP connections allowed to ports 389, 636, 3268 and 3269, including connections that have since closed | Network evidence only: it does not identify the LDAP account or client application, or prove that a bind succeeded |
 | Directory Service **2889** | Client endpoint and attempted identity for an unsigned SASL bind or a simple bind without TLS | Does not identify clients using only secure binds, and does not prove authentication succeeded |
+| Directory Service **1138/1139** | LDAP function entry/exit, context SID, source endpoint and operation identifier; 1139 also gives elapsed time | The context may be SYSTEM or anonymous, not the bind account. Traces are not unique connections, and do not establish bind success, TLS or signing |
 | **TCP samples** | Connections currently established on the same ports | A short connection can be missed between samples |
 
 For example, a retained 5156 event can show that `10.0.0.25` connected to a DC on port 636, even after the connection closed. It does not tell us which account was used or prove that the LDAP authentication succeeded.
@@ -20,8 +21,9 @@ For example, a retained 5156 event can show that `10.0.0.25` connected to a DC o
 - A **Tier 0 administration machine** with PowerShell 5.1 or later and WinRM access to the selected DCs.
 - An administration identity allowed to run remote commands and read the Security and Directory Service logs, audit policy, LDAP diagnostics registry value and TCP connection table on each DC.
 - The logging described below must already have been enabled **when the events occurred**, and the logs must still contain them. Events cannot be recovered for a period when logging was disabled.
+- For the detailed 1138/1139 audit, an authorized operator must temporarily set **`16 LDAP Interface Events = 5`** on selected DCs before the observation window.
 
-The logging settings are needed for historical events, not for TCP samples. The script can still collect from the available sources if a setting is disabled or a log is unavailable; review the coverage in the report.
+The settings generate historical events; they are not needed to read TCP samples or retained events. The script still queries available sources if the current level is lower, but reports missing prerequisites. It never enables level 5 itself.
 
 ## Run
 
@@ -31,10 +33,21 @@ Run with the current administration identity. No AD module is required.
 
 ```powershell
 .\Invoke-LdapDcAudit.ps1
-.\Invoke-LdapDcAudit.ps1 -Hours 48 -Samples 12 -IntervalSeconds 5 -OutDir 'C:\Audits\LDAP-Run01'
+.\Invoke-LdapDcAudit.ps1 -Hours 1 -ResolveClientNames -Samples 12 -IntervalSeconds 5 -OutDir 'C:\Audits\LDAP-Run01'
 ```
 
-DCs are queried sequentially using the current administration identity. The default is 24 hours of events and approximately one minute of TCP sampling per DC. The output directory must not already exist.
+DCs are queried sequentially using the current administration identity. The default is 24 hours of historical events and approximately one minute of TCP sampling per DC. Choose `-Hours` for your observation window; do not keep level 5 enabled just to fill the default 24 hours. The output directory must not already exist.
+
+### Optional IP-to-name lookup
+
+Add **`-ResolveClientNames`** to attempt reverse DNS (PTR) resolution from the **administration machine**. It uses Windows `Resolve-DnsName`, the structured PowerShell equivalent of `nslookup`, against the configured DNS servers. Ensure these are approved internal resolvers.
+
+- DNS only: no LLMNR, NetBIOS or hosts-file fallback. No client machine is contacted.
+- Each unique address is cached across DCs and evidence sources, including negative answers and errors. IPv4-mapped IPv6 addresses share the IPv4 result. Multiple PTR names are retained.
+- Loopback, unspecified, link-local and multicast/reserved addresses are explicitly skipped. In particular, `127.0.0.1` and `::1` refer to the observed DC, not the administration machine.
+- Lookups use shorter DNS timeouts, but a large set of unique IPs can still extend the audit. Without the switch, no DNS queries are made.
+
+The IP is never replaced. PTR records can be absent, stale or misleading: a returned name is a **current DNS hint**, not proof of machine identity or the owner of the IP at the event time.
 
 ## Logging prerequisites
 
@@ -58,29 +71,57 @@ auditpol.exe /get '/subcategory:{0CCE9226-69AE-11D9-BED3-505054503030}'
 
 **Assess the impact first:** Success auditing can generate a very high volume of events for network activity across the DC, not just LDAP. Filtering the report does not reduce event generation. Pilot on a limited scope, review Security log size and forwarding, and monitor retention so other security events are not overwritten too quickly. For a temporary audit, record and restore the previous policy through the appropriate GPO or local policy.
 
-### Why enable LDAP diagnostic events for event 2889?
+### LDAP diagnostics: temporary level 5 for 1138/1139
 
-Event **2889** can identify the client endpoint and attempted account for insecure binds; event 5156 cannot provide that account. To generate 2889 events, set the `16 LDAP Interface Events` registry value under `HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Diagnostics` to **2** on the DCs in scope. Levels 3 and above can generate substantially more events and affect performance; review any existing higher setting before changing it. Review the Directory Service log size and retention, and restore the previous value after a temporary audit.
+Under `HKLM:\SYSTEM\CurrentControlSet\Services\NTDS\Diagnostics`, the **`16 LDAP Interface Events`** value controls this logging:
 
-This diagnostic setting records events; it does not enforce LDAP signing. The script only reads the current settings: it never enables auditing, changes policy or restarts services.
+- **Level 2** is sufficient for **2889**, which reports insecure bind attempts.
+- **Level 5** (internal tracing) is required for **1138/1139**. These traces can add an identity context beyond 2889; they are not a complete inventory of authenticated LDAP accounts.
+
+**Use level 5 only for a short, approved campaign:**
+
+1. Select the DCs and observation window. Record the previous value and coordinate with any existing diagnostic campaign.
+2. Review Directory Service log size, retention and forwarding. Have an authorized operator set the value to **5** on those DCs.
+3. Let representative activity occur. Monitor event volume, retention and DC performance; shorten or stop the campaign if needed.
+4. Run the collector after the observation window. The event queries read past activity; TCP sampling does not extend the historical event window.
+5. Restore the **recorded previous value** after collection, not an unconditional value of 0 or 2.
+
+Microsoft warns that diagnostic levels 3 and above consume more resources and can degrade performance. Level 5 can quickly overwrite useful Directory Service history. The script's event limit does not reduce event generation.
+
+This setting records diagnostics; it does not enforce LDAP signing. The script only reads settings and events: it never enables auditing, changes policy or restarts services.
 
 ## Outputs
 
 - **`LDAP_Audit.csv`**: one consolidated file for all DCs and sources. Filter `RecordType`: `Observation` for evidence, `Coverage` for collection status, `ParseError` for rejected events. Unavailable fields stay empty.
-- **`LDAP_Audit.html`**: standalone report explaining the sources, results by DC, ports, IP addresses, insecure bind events and coverage issues. Expandable tables retain the underlying evidence and diagnostics. No external resources.
+- **`LDAP_Audit.html`**: standalone report explaining the sources, results by DC, ports, IP addresses, LDAP identity contexts, insecure bind events and coverage issues. Expandable tables retain the underlying evidence and diagnostics. No external resources.
 
-Sources remain separate rows in the **same CSV**: the script does not copy an account from 2889 onto unrelated 5156/TCP observations sharing an IP. `AttemptedIdentity` can be a service account or a user; it is not proof of successful authentication. Bind type `0` = unsigned SASL; `1` = simple bind without TLS.
+Sources remain separate rows in the **same CSV**. No account is copied onto unrelated network observations sharing an IP:
 
-By default, the newest **10,000 matching events per source/DC** are processed. An extra event detects truncation; use `-MaxEventsPerSource 50000` or a shorter window if needed. The HTML shows up to 500 evidence rows per DC; the CSV contains all collected evidence and status rows. Collection failures, parsing errors, truncation or retention gaps produce warnings and exit code 1, **after** reports are generated.
+- **2889:** `AttemptedIdentity` reports the attempted account. Bind type `0` = unsigned SASL; `1` = simple bind without TLS.
+- **1138/1139:** `ContextSID` and `ContextIdentity` describe the function's context, not necessarily the LDAP bind account. Names are resolved on the DC once per SID and reflect current mappings. `IdentityResolutionStatus` makes lookup failures visible; the original SID remains available.
+- `EventUserSID` preserves the separate event-metadata user SID. `Operation`, `OperationId` and `ElapsedMilliseconds` preserve the trace context; elapsed time is present only for 1139. Opaque Data fields remain in `Details`.
+- With DNS enabled, `ClientDnsNames`, `DnsResolutionStatus` and `DnsResolutionDetails` add the PTR result to observations. Status is `Resolved`, `NotFound`, `Skipped` or `Failed`; fields stay empty when DNS was not requested. Names appear in the HTML IP, trace, bind and raw-evidence tables. Formula-prefixed PTR values are protected with a leading apostrophe in the CSV.
 
-Check the **Coverage** rows even if the script exits successfully. For `WFP policy (current)`, `Checked` means that `auditpol` was read successfully, not that Success auditing is enabled: inspect the returned policy text. The LDAP diagnostic status also reflects only the current setting. Neither check proves that logging was enabled throughout the requested period.
+The parser uses XML parameters, not localized message text. It validates the documented eight-parameter 1138/1139 layouts; unsupported layouts appear as `ParseError` rows. Validate representative XML events on the target Windows Server versions before wider use.
 
-**Limits:** no data is not proof of no LDAP use. Logging history and complete retention cannot be guaranteed; sampling misses short connections. Long-lived connections may predate the event window. Counts are evidence rows, not LDAP requests or unique connections. NAT/proxies can hide the original client, and port 389 can use StartTLS. Times are UTC. Protect both reports.
+**Troubleshooting:** the technical channel name is **`Directory Service`** (singular). If coverage shows `Read` above zero but `parsed: 0`, inspect `ParseError` rows: the query found events but decoding failed. Classic events can include `<EventID Qualifiers="...">`; the parser reads the element's text so this attribute does not prevent collection.
+
+By default, the newest **10,000 matching events per source/DC** are processed, with separate limits for 1138 and 1139. An extra event detects truncation; use `-MaxEventsPerSource 50000` or a shorter window if appropriate. The HTML shows up to 25 trace rows in the context section and 500 evidence rows per DC; the CSV contains all collected evidence and status rows.
+
+Collection failures, parsing errors, truncation, retention gaps, unresolved SID lookups, DNS lookup failures or missing current LDAP diagnostic prerequisites produce warnings and exit code **1**, **after** reports are generated. Available evidence is still saved. A valid DNS answer with no PTR record (`NotFound`) is not an error; timeouts or other lookup failures remain visible as `Failed`.
+
+Check the **Coverage** rows even if the script exits successfully. For `WFP policy (current)`, `Checked` means that `auditpol` was read successfully, not that Success auditing is enabled: inspect the returned policy text. Separate LDAP checks report whether the current level supports 2889 and 1138/1139. Neither proves that logging was enabled throughout the requested period; a lower current level does not invalidate retained historical traces.
+
+**Limits:** no data is not proof of no LDAP use. Logging history and complete retention cannot be guaranteed; sampling misses short connections. Long-lived connections may predate the event window. Counts are evidence rows, not LDAP requests or unique connections. Function entry/exit events are not paired or deduplicated as sessions; operation identifiers are not treated as globally unique. Directory Service events do not supply the destination port. NAT/proxies can hide the original client, and port 389 can use StartTLS. Times are UTC. Protect both reports and the detailed logs.
+
+[Offline regression tests](./Auditing%20LDAP%20Connections%20on%20Domain%20Controllers/Tests/Invoke-LdapDcAudit.Tests.ps1) cover qualified and unqualified event identifiers using anonymized XML and mocked DC reads. They do not enable logging, connect to live DCs or query real DNS servers.
 
 ## References
 
 - [Microsoft: Security event 5156](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-5156)
 - [Microsoft: Audit Filtering Platform Connection](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/audit-filtering-platform-connection)
 - [Microsoft: LDAP signing events 2887-2889](https://learn.microsoft.com/en-us/troubleshoot/windows-server/active-directory/enable-ldap-signing-in-windows-server)
+- [Microsoft: 1138/1139 parameter layouts](https://support.microsoft.com/en-us/servicing/os/windows/2017/01/events-1138-and-1139-are-logged-and-contain-incorrect-data-in-the-ad-ds-log) (historical Server 2012 reference; not a claim that its old defect affects current versions)
 - [Microsoft: AD diagnostic event logging levels](https://learn.microsoft.com/en-us/troubleshoot/windows-server/active-directory/configure-ad-and-lds-event-logging)
 - [Microsoft: MSFT_NetTCPConnection](https://learn.microsoft.com/en-us/windows/win32/fwp/wmi/nettcpipprov/msft-nettcpconnection)
+- [Microsoft: Resolve-DnsName](https://learn.microsoft.com/en-us/powershell/module/dnsclient/resolve-dnsname?view=windowsserver2025-ps)

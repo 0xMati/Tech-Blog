@@ -146,6 +146,87 @@ Whichever path you choose, restrict the sources and grant only the required perm
 
 **`-UseSSL` only selects HTTPS.** It does not select client-certificate authentication, add an MFA prompt, or solve the second hop.
 
+### Block NTLM without relying on the operator
+
+`-Authentication Kerberos` protects the individual connection: Kerberos succeeds, or the connection fails without NTLM fallback.
+
+But what if an administrator leaves that parameter out?
+
+**Choose the scope of the rule first:**
+
+| Your requirement | Control |
+|---|---|
+| Selected AD administrator accounts must not authenticate with NTLM. | **Protected Users**, with its prerequisites met. Negotiate can remain enabled. |
+| This server's WinRM service must accept only Kerberos, regardless of the account. | **Kerberos-only service configuration**, with the other authentication methods disabled. |
+
+#### Option A: protect selected AD accounts with Protected Users
+
+Keep Kerberos and Negotiate enabled in WinRM. Use a compatible AD administrator account that belongs to **Protected Users**.
+
+- **Kerberos is available:** authentication can succeed without the operator adding `-Authentication Kerberos`.
+- **NTLM is attempted:** the domain controller refuses authentication for that protected account.
+
+**This blocks successful NTLM authentication. It does not guarantee that the client never attempts NTLM.**
+
+> [!IMPORTANT]
+> Protected Users protects **accounts**, not the WinRM service.
+>
+> It does not change WinRM's authentication settings. Other authorized accounts outside the group, including local accounts, may still use NTLM if the service allows it.
+
+Protected Users is for compatible human AD accounts. **Do not add service or computer accounts.**
+
+<details>
+<summary>Protected Users: prerequisites and rollout checks</summary>
+
+- Use a **domain functional level of Windows Server 2012 R2 or later** and compatible, patched Windows hosts.
+- The account must have usable **Kerberos AES keys**. RC4-only accounts can be locked out.
+- Start with one pilot account, not every privileged administrator. Keep a tested recovery access path.
+- Use a **new sign-in** to apply client protections. Test fresh connections, not an already-open PowerShell session.
+- Check the other restrictions: no offline sign-in, CredSSP/delegation limitations, and TGTs limited to four hours without renewal beyond that lifetime.
+
+For evidence of an NTLM refusal caused by Protected Users, the DC can record event **100** in `ProtectedUserFailures-DomainController`. This log is disabled by default; enable it through the approved logging process before testing.
+
+See the [Protected Users documentation](https://learn.microsoft.com/en-us/windows-server/security/credentials-protection-and-management/protected-users-security-group) before rollout.
+
+</details>
+
+#### Option B: allow only Kerberos in the WinRM service
+
+Configure the **receiving server's** `WSMan:\localhost\Service\Auth`, not just the PAW's client settings.
+
+The intended authentication settings are:
+
+```text
+Kerberos    = true
+Negotiate   = false
+Basic       = false
+Certificate = false
+CredSSP     = false
+```
+
+These are authentication methods, not listener settings. `Certificate` here means **client-certificate authentication**.
+
+NTLM has no separate WinRM authentication switch: it is available through Negotiate. The server-side GPO **WinRM Service > Disallow Negotiate authentication = Enabled** rejects that negotiation mode.
+
+> [!WARNING]
+> **Negotiate is not another name for NTLM.**
+>
+> Disabling it rejects Negotiate itself, even when a client would otherwise negotiate Kerberos. Tools that require Negotiate can fail in a working domain.
+>
+> Inventory consumers and test a pilot before enforcement. Keep console access for rollback.
+
+Check that every consumer can authenticate with Kerberos without depending on Negotiate. This policy restricts **WinRM on this server**, not NTLM use by every other Windows service.
+
+#### Verify the rule, not just a successful connection
+
+Use fresh authentications after the policy or account change:
+
+1. Confirm that the expected Kerberos connection and real task succeed. A successful call without `-Authentication` is not, by itself, proof of Kerberos.
+2. For Protected Users, confirm that a controlled NTLM test is refused **because of account protection**.
+3. For a Kerberos-only service, confirm that other authentication methods are rejected **by WinRM**.
+
+A firewall block or an endpoint permission error does not prove that NTLM authentication was refused.
+
 ### Two shortcuts to avoid
 
 - **Replacing DNS with an IP address.** Use DNS names for the normal Kerberos setup here. Fix DNS, trust or SPN problems instead.
@@ -546,7 +627,7 @@ Get-Item -Path WSMan:\localhost\Client\TrustedHosts
 
 - Expect `AllowUnencrypted = false` on both ends.
 - Match enabled authentication methods to actual consumers. Client and service defaults differ.
-- To reduce NTLM, audit dependencies and use supported authentication policies. Do not randomly disable WinRM's Negotiate setting.
+- To reduce NTLM, audit dependencies and choose the right [account or service control](#block-ntlm-without-relying-on-the-operator). Do not disable Negotiate without testing its consumers.
 
 ### Collect useful evidence
 
@@ -611,6 +692,7 @@ Before removing listeners or disabling the service:
 - [ ] Consumers, commands, identities and configuration owners are documented.
 - [ ] Only approved sources can reach the listeners, including over IPv6.
 - [ ] Kerberos is verified where required. HTTPS certificate validation stays enabled.
+- [ ] NTLM prevention has an explicit scope: protected AD accounts or the WinRM service. Fresh success and refusal tests confirm the rule.
 - [ ] `AllowUnencrypted` is false. Basic, CredSSP and TrustedHosts exceptions are explicitly justified or absent.
 - [ ] Endpoint and resource permissions match the task. Monitoring is not automatically full administration.
 - [ ] Tier boundaries are preserved. Any second hop has a reviewed identity design.
@@ -632,6 +714,8 @@ Before removing listeners or disabling the service:
 - [Configure WinRM for HTTPS](https://learn.microsoft.com/en-us/troubleshoot/windows-client/system-management-components/configure-winrm-for-https) and [New-WSManInstance](https://learn.microsoft.com/en-us/powershell/module/microsoft.wsman.management/new-wsmaninstance?view=powershell-5.1)
 - [Set-WSManInstance](https://learn.microsoft.com/en-us/powershell/module/microsoft.wsman.management/set-wsmaninstance?view=powershell-5.1)
 - [WinRM ADMX-backed policy descriptions](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-remotemanagement)
+- [WinRM authentication methods](https://learn.microsoft.com/en-us/windows/win32/winrm/authentication-for-remote-connections)
+- [Protected Users prerequisites and restrictions](https://learn.microsoft.com/en-us/windows-server/security/credentials-protection-and-management/protected-users-security-group)
 - [Just Enough Administration](https://learn.microsoft.com/en-us/powershell/scripting/security/remoting/jea/overview)
 - [Making the second hop](https://learn.microsoft.com/en-us/powershell/scripting/security/remoting/ps-remoting-second-hop)
 - [Disable-PSRemoting](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/disable-psremoting?view=powershell-5.1)
